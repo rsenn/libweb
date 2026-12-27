@@ -15,7 +15,8 @@
  *     FactoryEndpoint  method table for RPCServer
  *                      (new/list/delete/invoke/keys/names/symbols/
  *                       properties/methods/get/set)
- *     FactoryClient    RPCClient subclass, returns a Proxy per remote object
+ *     FactoryClient    RPCClient subclass mirroring FactoryEndpoint
+ *     FactoryProxy     transparent Proxy wrapper around a remote instance
  *
  * Both layers push their plain messages through structured-data.js
  * encode()/decode(), so any value the registry understands — Map, Set,
@@ -276,7 +277,6 @@ export class Connection {
     }
 
     let response = this.processMessage(data);
-    //this.log('onmessage', response);
 
     if(isThenable(response)) {
       response.then(
@@ -358,16 +358,6 @@ Connection.list = [];
 
 /**
  * @class RPCServer — the JSON-RPC 1.0 / 2.0 endpoint.
- *
- * Dispatches requests from a `methods` table: a function per method name,
- * called with the request params. A method returns its result (or a
- * Promise of it) or throws; layer-1 methods may also answer in the legacy
- * Respond() shape `{success, result?, error?}`.
- *
- * @param      {Object}   methods
- * @param      {Boolean}  verbose
- * @param      {Object}   codec
- * @param      {String}   version  "2.0" (default) or "1.0"
  */
 export class RPCServer extends Connection {
   #instances = {};
@@ -460,10 +450,6 @@ define(RPCServer.prototype, { [Symbol.toStringTag]: "RPCServer" });
 
 /**
  * @class RPCClient — the JSON-RPC 1.0 / 2.0 caller.
- *
- * @param      {Boolean}  verbose
- * @param      {Object}   codec
- * @param      {String}   version  "2.0" (default) or "1.0"
  */
 export class RPCClient extends Connection {
   #handlers = {};
@@ -557,10 +543,6 @@ define(RPCClient.prototype, { [Symbol.toStringTag]: "RPCClient" });
  * @class FactoryEndpoint — a method table for RPCServer, one JSON-RPC
  * method per object operation. Remote object references travel as
  * registered InstanceRef values through structured-data.
- *
- * @param      {Object}   classes    class registry, name -> constructor
- * @param      {Boolean}  verbose
- * @param      {Object}   instances  live instances, key -> object
  */
 export function FactoryEndpoint(classes, verbose, instances = {}) {
   const makeId = IdSequencer(0);
@@ -569,7 +551,7 @@ export function FactoryEndpoint(classes, verbose, instances = {}) {
 
   return {
     new(name, args = []) {
-      let obj, ret, instance;
+      let obj, instance;
 
       try {
         obj = new classes[name](...args.map(a => DecodeValue(a, instances)));
@@ -619,7 +601,7 @@ export function FactoryEndpoint(classes, verbose, instances = {}) {
     properties: instance(members(v => !isFunction(v))),
     methods: instance(members(v => isFunction(v))),
     get: instance((obj, property, instance) => {
-      if(property in obj /* && !isFunction(obj[property])*/) {
+      if(property in obj) {
         const result = obj[property];
         return Respond(true, result);
       }
@@ -639,7 +621,6 @@ export function FactoryEndpoint(classes, verbose, instances = {}) {
       Respond(
         true,
         GetKeys(d).reduce((acc, key) => {
-          /* accessors are functions, they stay here */
           const { value, get, set, ...desc } = d[key];
           let v = value || obj[key];
 
@@ -654,7 +635,6 @@ export function FactoryEndpoint(classes, verbose, instances = {}) {
               }
             }
 
-            /* a value that cannot be sent is left out, the key stays */
             entry.push(isCloneable(v) ? v : undefined, RemoveFalsish(desc));
             acc.push(entry);
           }
@@ -666,13 +646,9 @@ export function FactoryEndpoint(classes, verbose, instances = {}) {
 }
 
 /**
- * @class FactoryClient — creates remote objects and returns a Proxy for
- * each. Method calls and property access become JSON-RPC calls; arbitrary
- * values travel through structured-data.
- *
- * @param      {Boolean}  verbose
- * @param      {Object}   codec
- * @param      {String}   version  "2.0" (default) or "1.0"
+ * @class FactoryClient — explicit RPC mirror of FactoryEndpoint.
+ * Every method maps directly to the remote factory operations without
+ * wrapping instances in a Proxy.
  */
 export class FactoryClient extends RPCClient {
   constructor(verbose, codec, version = RPCVersion) {
@@ -680,15 +656,53 @@ export class FactoryClient extends RPCClient {
   }
 
   async new(className, ...params) {
-    const { key: instance } = await this.call(
+    const res = await this.call(
       "new",
       className,
       params.map(a => EncodeValue(a)),
     );
+    return typeof res == "object" && res != null && "key" in res ? res.key : res;
+  }
 
-    const methodList = await this.call("methods", instance, true, false),
-      propertyList = await this.call("properties", instance, true, false);
+  list = () => this.call("list");
+  delete = instance => this.call("delete", instance);
+  invoke = (instance, method, params = []) =>
+    this.call(
+      "invoke",
+      instance,
+      method,
+      params.map(a => EncodeValue(a)),
+    );
+  keys = (instance, enumerable = true) => this.call("keys", instance, enumerable);
+  names = (instance, enumerable = true) => this.call("names", instance, enumerable);
+  symbols = (instance, enumerable = true) => this.call("symbols", instance, enumerable);
+  properties = (instance, keyDescriptor = true, valueDescriptor = true, source = false) =>
+    this.call("properties", instance, keyDescriptor, valueDescriptor, source);
+  methods = (instance, keyDescriptor = true, valueDescriptor = true, source = false) =>
+    this.call("methods", instance, keyDescriptor, valueDescriptor, source);
+  get = (instance, property) => this.call("get", instance, property);
+  set = (instance, property, value) => this.call("set", instance, property, EncodeValue(value));
+  id = proxy => proxy?.[idSymbol];
+}
 
+define(FactoryClient.prototype, { [Symbol.toStringTag]: "FactoryClient" });
+
+/**
+ * @class FactoryProxy — transparent Proxy wrapper around a remote instance
+ * managed through a FactoryClient.
+ */
+export class FactoryProxy {
+  static async create(client, className, ...params) {
+    const instance = await client.new(className, ...params);
+    const [methodList, propertyList] = await Promise.all([
+      client.methods(instance, true, false),
+      client.properties(instance, true, false),
+    ]);
+
+    return new FactoryProxy(client, instance, { methodList, propertyList });
+  }
+
+  constructor(client, instance, { methodList = [], propertyList = [] } = {}) {
     const methods = methodList.map(([key]) => key);
     const properties = propertyList.map(([key]) => key);
     const descriptors = Object.fromEntries([...methodList, ...propertyList].map(([key, value, desc]) => [key, desc]));
@@ -697,57 +711,38 @@ export class FactoryClient extends RPCClient {
       {},
       {
         get: (target, prop) => {
-          let tmp;
-
           if(prop == idSymbol) return instance;
+          if(prop == "$client") return client;
+          if(prop == "$instance") return instance;
 
-          if((tmp = methods.indexOf(prop)) != -1) {
-            return (...args) =>
-              this.call(
-                "invoke",
-                instance,
-                prop,
-                args.map(a => EncodeValue(a)),
-              );
-          } else if((tmp = properties.indexOf(prop)) != -1) {
-            return this.call("get", instance, prop);
+          if(methods.indexOf(prop) != -1) {
+            return (...args) => client.invoke(instance, prop, args);
+          }
+          if(properties.indexOf(prop) != -1) {
+            return client.get(instance, prop);
           }
         },
         ownKeys: () => [...new Set([...methods, ...properties])],
         set: (target, prop, value) => {
           if(properties.indexOf(prop) == -1) return false;
-          this.call("set", instance, prop, EncodeValue(value)).catch(err => this.log("ERROR", "set failed:", prop, err?.message ?? err));
+          client.set(instance, prop, value).catch(err => client.log("ERROR", "set failed:", prop, err?.message ?? err));
           return true;
         },
-        /* a getter for properties, so enumerating the keys does not fetch
-         * every value; methods come back as functions through get() */
         getOwnPropertyDescriptor: (target, prop) => {
           const { writable, ...desc } = descriptors[prop] ?? {};
 
           if(methods.indexOf(prop) != -1) return { ...desc, enumerable: true, configurable: true, writable: false };
 
-          return { ...desc, enumerable: true, configurable: true, get: () => this.call("get", instance, prop) };
+          return { ...desc, enumerable: true, configurable: true, get: () => client.get(instance, prop) };
         },
       },
     );
   }
-
-  list = () => this.call("list");
-  id = proxy => proxy[idSymbol];
 }
 
 /**
  * @class RPC socket — wires Connection endpoints to a WebSocket-like
- * transport. `service` may be:
- *   - a Connection instance, shared by every socket (as before), or
- *   - a Connection subclass, instantiated per socket with `...args`, or
- *   - a factory function returning a Connection per socket
- *
- * @class      RPCSocket
- * @param      {String}   url
- * @param      {Function} service
- * @param      {Boolean}  verbose
- * @param      {...*}     args    passed to the service constructor/factory
+ * transport.
  */
 export class RPCSocket {
   constructor(url, service, verbose, ...args) {
@@ -864,7 +859,7 @@ export class RPCSocket {
   }
 }
 
-for(let ctor of [RPCSocket, Connection, RPCClient, RPCServer]) {
+for(let ctor of [RPCSocket, Connection, RPCClient, RPCServer, FactoryClient]) {
   let set = new Set();
   define(ctor, {
     set,
