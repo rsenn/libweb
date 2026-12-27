@@ -1,31 +1,52 @@
-import { decode, deserializeSymbol, encode, register, serializeSymbol } from './structured-data.js';
+/* rpc.js — layered remote procedure calls
+ *
+ *   layer 0: JSON-RPC 2.0 message protocol, transport-agnostic
+ *     Connection    framing + codec + lifecycle; plug in a WebSocket via
+ *                   `socket`, any fd-like via `send`/`fd`
+ *     RPCServer     {"jsonrpc":"2.0","method","params","id"}  ->
+ *                   {"jsonrpc":"2.0","result":…, "id"}  or
+ *                   {"jsonrpc":"2.0","error":{"code","msg",…}, "id"}
+ *     RPCClient     call() -> Promise, notify() -> fire-and-forget
+ *
+ *   layer 1: object factory, speaks JSON-RPC 2.0 through layer 0
+ *     FactoryEndpoint  method table for RPCServer
+ *                      (new/list/delete/invoke/keys/names/symbols/
+ *                       properties/methods/get/set)
+ *     FactoryClient    RPCClient subclass, returns a Proxy per remote object
+ *
+ * Both layers push their plain messages through structured-data.js
+ * encode()/decode(), so any value the registry understands — Map, Set,
+ * Date, RegExp, BigInt, boxed primitives, Error, cycles, registered
+ * classes — travels even over a plain-JSON codec.
+ */
+import { decode, deserializeSymbol, encode, register, serializeSymbol } from "./structured-data.js";
 
 export { register, serializeSymbol, deserializeSymbol };
 
 const IdSequencer = (start = 0, typedArr = Uint32Array, a) => ((a = new typedArr([start])), () => a[0]++);
-const StringLength = str => str.replace(/\x1b\[[^m]*m/g, '').length;
-const PadEnd = (str, n, ch = ' ') => str + ch.repeat(Math.max(0, n - StringLength(str)));
-const Color = (str, ...args) => `\x1b[${args.join(';')}m${str}\x1b[0m`;
+const StringLength = str => str.replace(/\x1b\[[^m]*m/g, "").length;
+const PadEnd = (str, n, ch = " ") => str + ch.repeat(Math.max(0, n - StringLength(str)));
+const Color = (str, ...args) => `\x1b[${args.join(";")}m${str}\x1b[0m`;
 const IsUpper = s => s.toUpperCase(s) == s;
 const Log = (...args) => console.log(...args);
 const LogMethod = (className, method, ...args) =>
   Log(
     PadEnd(
-      className + Color('.', 1, 36) + Color(method, ...(method == 'constructor' ? [38, 5, 165] : method.startsWith('on') && method.length > 2 ? [38, 5, IsUpper(method[2]) ? 40 : 45] : [38, 5, 208])),
+      className + Color(".", 1, 36) + Color(method, ...(method == "constructor" ? [38, 5, 165] : method.startsWith("on") && method.length > 2 ? [38, 5, IsUpper(method[2]) ? 40 : 45] : [38, 5, 208])),
       25,
     ),
     ...args,
   );
 
-const Compact = console.config ? () => console.config({ compact: true }) : () => '';
-const idSymbol = Symbol.for('rpcid');
+const Compact = console.config ? () => console.config({ compact: true }) : () => "";
+const idSymbol = Symbol.for("rpcid");
 
 function isObject(value) {
-  return typeof value == 'object' && value != null;
+  return typeof value == "object" && value != null;
 }
 
 function isFunction(value) {
-  return typeof value == 'function';
+  return typeof value == "function";
 }
 
 function isThenable(value) {
@@ -39,7 +60,7 @@ function getPrototypeName(proto) {
 /** @interface MessageReceiver */
 export class MessageReceiver {
   static [Symbol.hasInstance](instance) {
-    return 'onmessage' in instance;
+    return "onmessage" in instance;
   }
 
   /** @abstract */
@@ -51,12 +72,12 @@ export class MessageReceiver {
 /** @interface MessageTransmitter */
 export class MessageTransmitter {
   static [Symbol.hasInstance](instance) {
-    return isFunction(sendMessage);
+    return isFunction(instance?.sendMessage);
   }
 
   /** @abstract */
   sendMessage() {
-    throw new Error(`MessageReceiver.sendMessage unimplemented`);
+    throw new Error(`MessageTransmitter.sendMessage unimplemented`);
   }
 }
 
@@ -73,79 +94,79 @@ Object.defineProperty(MessageTransceiver, Symbol.hasInstance, {
   value: instance => [MessageReceiver, MessageTransmitter].every(ctor => ctor[Symbol.hasInstance](instance)),
 });
 
+/* ---- layer 0: JSON-RPC 2.0 -------------------------------------------------- */
+
+export const RPCVersion = "2.0";
+
+/* standard JSON-RPC 2.0 error codes (the -32000…-32099 range stays reserved
+ * for the application) */
+export const RPC_PARSE_ERROR = -32700;
+export const RPC_INVALID_REQUEST = -32600;
+export const RPC_METHOD_NOT_FOUND = -32601;
+export const RPC_INVALID_PARAMS = -32602;
+export const RPC_INTERNAL_ERROR = -32603;
+export const RPC_SERVER_ERROR_BASE = -32000; /* to -32099 */
+
+/** an error with a JSON-RPC error code; throw it from a server method to
+ * control the code the peer receives */
+export class JsonRpcError extends Error {
+  constructor(code = RPC_INTERNAL_ERROR, message = "Internal error", data) {
+    super(message);
+    define(this, { code, ...(data === undefined ? {} : { data }), name: "JsonRpcError" });
+  }
+
+  toJSON() {
+    const { code, message, data } = this;
+    return { code, message, ...(data === undefined ? {} : { data }) };
+  }
+}
+
+export const MakeRpcRequest = (method, params = [], id) => ({
+  jsonrpc: RPCVersion,
+  method,
+  params,
+  ...(id === undefined ? {} : { id }),
+});
+
+/* a successful response; a missing result becomes null per spec */
+export const MakeRpcResult = (id, result) => ({ jsonrpc: RPCVersion, id, result: result === undefined ? null : result });
+
+export const MakeRpcError = (id, code, message, data) => ({
+  jsonrpc: RPCVersion,
+  id: id ?? null,
+  error: { code, message, ...(data === undefined ? {} : { data }) },
+});
+
 export const codecs = {
   none() {
     return {
-      name: 'none',
+      name: "none",
       encode: v => v,
       decode: v => v,
     };
   },
   json(verbose = false) {
     return {
-      name: 'json',
+      name: "json",
       encode: v => JSON.stringify(v, ...(verbose ? [null, 2] : [])),
       decode: v => JSON.parse(v),
     };
   },
   async bjson() {
-    const { write, read } = await import('bjson');
+    const { write, read } = await import("bjson");
 
-    return { name: 'bjson', encode: v => write(v), decode: v => read(v) };
+    return { name: "bjson", encode: v => write(v), decode: v => read(v) };
   },
   async js(verbose = false) {
-    const { inspect } = await import('inspect');
+    const { inspect } = await import("inspect");
 
     return {
-      name: 'js',
+      name: "js",
       encode: v => inspect(v, { colors: false, compact: verbose ? false : -2, reparseable: true }),
       decode: v => eval(`(${v})`),
     };
   },
 };
-
-export function RPCApi(connection) {
-  let api;
-  api = define(new.target ? this : new RPCApi(c), { connection });
-
-  return api;
-}
-
-for(let cmd of ['list', 'new', 'methods', 'properties', 'keys', 'names', 'symbols', 'call', 'set', 'get']) RPCApi.prototype[cmd] = MakeCommandFunction(cmd, o => o.connection);
-
-export function RPCProxy(connection) {
-  let obj = define(new.target ? this : new RPCProxy(c), { connection });
-
-  return new Proxy(obj, {});
-}
-
-export function RPCObject(instance, connection) {
-  let obj = define(new.target ? this : new RPCObject(instance), { connection, instance });
-
-  return api.methods({ instance }).then(r => Object.assign(obj, r));
-}
-
-define(RPCObject.prototype, { [Symbol.toStringTag]: 'RPCObject' });
-
-export function RPCFactory(api) {
-  async function Factory(opts) {
-    if(typeof opts == 'string') {
-      const name = opts;
-      opts = { class: name };
-    }
-    const instance = await api.new(opts);
-    const { connection } = api;
-    const obj = Object.setPrototypeOf(define({}, { instance, connection }), RPCObject.prototype);
-
-    return define(obj, await api.methods(instance));
-  }
-
-  return Factory;
-}
-
-RPCFactory.prototype = function() {};
-
-define(RPCFactory.prototype, { [Symbol.toStringTag]: 'RPCFactory' });
 
 /* a remote object as an argument, only its id travels */
 class InstanceRef {
@@ -162,12 +183,12 @@ class InstanceRef {
   }
 }
 
-register(InstanceRef, 'rpc.instance');
+register(InstanceRef, "rpc.instance");
 
 export function EncodeValue(arg) {
   if(isObject(arg)) {
     if(arg[idSymbol] !== undefined) return new InstanceRef(arg[idSymbol]);
-    if(arg instanceof RPCObject) return new InstanceRef(arg.instance);
+    if(getPrototypeName(arg) == "RPCObject") return new InstanceRef(arg.instance);
   }
 
   return arg;
@@ -188,7 +209,7 @@ export class Connection {
   static fromSocket = new WeakMap();
 
   constructor(codec, verbose) {
-    codec ??= 'json';
+    codec ??= "json";
 
     define(this, {
       makeId: IdSequencer(0),
@@ -196,8 +217,8 @@ export class Connection {
       log: verbose ? (arg, ...args) => LogMethod(getPrototypeName(this), arg, ...args) : () => {},
     });
 
-    define(this, typeof codec == 'string' && codecs[codec] ? { codecName: codec, codec: codecs[codec]() } : {});
-    define(this, typeof codec == 'object' && codec.name ? { codecName: codec.name, codec } : {});
+    define(this, typeof codec == "string" && codecs[codec] ? { codecName: codec, codec: codecs[codec]() } : {});
+    define(this, typeof codec == "object" && codec.name ? { codecName: codec.name, codec } : {});
 
     (this.constructor ?? Connection).set.add(this);
   }
@@ -205,14 +226,14 @@ export class Connection {
   error(message) {
     this.log(`ERROR: ${message}`);
     this.exception = new Error(message);
-    this.log('error(', message, ')');
+    this.log("error(", message, ")");
     /* a browser WebSocket takes only 1000 or 3000-4999 and 123 bytes */
-    this.close(4002, message.replace(/[^\x20-\x7e]/g, '?').slice(0, 123));
+    this.close(4002, message.replace(/[^\x20-\x7e]/g, "?").slice(0, 123));
     return this.exception;
   }
 
-  close(status = 1000, reason = 'closed') {
-    this.log('close(', status, reason, ')');
+  close(status = 1000, reason = "closed") {
+    this.log("close(", status, reason, ")");
     this.socket?.close(status, reason);
     delete this.fd;
     this.connected = false;
@@ -222,13 +243,17 @@ export class Connection {
     const { codec } = this;
 
     if(!msg) return;
-    if(typeof msg == 'string' && msg.trim() == '') return;
+    if(typeof msg == "string" && msg.trim() == "") return;
     let data;
 
     try {
       data = decode(codec.decode((msg && msg.data) || msg));
     } catch(err) {
       this.error(`cannot decode message: ${err.message}`);
+      /* per JSON-RPC 2.0 a parse error is reported with a null id */
+      try {
+        this.sendMessage(MakeRpcError(null, RPC_PARSE_ERROR, err.message));
+      } catch {}
       this.cleanup?.();
       return;
     }
@@ -236,16 +261,27 @@ export class Connection {
     let response = this.processMessage(data);
     //this.log('onmessage', response);
 
-    if(isThenable(response)) response.then(r => this.sendReply(r));
-    else if(response !== undefined) this.sendReply(response);
+    if(isThenable(response)) {
+      response.then(
+        r => Promise.resolve(this.sendReply(r)).catch(err => this.log("ERROR", "sendReply:", err?.message ?? err)),
+        err => {
+          const id = isObject(data) ? data.id : null;
+          if(id !== undefined) {
+            this.sendReply(MakeRpcError(id, err?.code ?? RPC_INTERNAL_ERROR, err?.message ?? String(err)));
+          }
+        },
+      );
+    } else if(response !== undefined) {
+      this.sendReply(response);
+    }
   }
 
   /* a result that cannot be encoded is answered with the error */
   sendReply(reply) {
     const failed = error => {
-      if(reply.id === undefined) throw error;
+      if(!isObject(reply) || reply.id === undefined) throw error;
 
-      return this.sendMessage({ id: reply.id, ...Respond(false, error) });
+      return this.sendMessage(MakeRpcError(reply.id, error?.code ?? RPC_INTERNAL_ERROR, error?.message ?? String(error), error?.stack ? { stack: error.stack } : undefined));
     };
 
     try {
@@ -256,39 +292,39 @@ export class Connection {
   }
 
   processMessage(data) {
-    this.log('processMessage', { data });
-    throw new Error('Virtual method');
+    this.log("processMessage", { data });
+    throw new Error("Virtual method");
   }
 
   onopen() {
-    this.log('onopen', Compact(), this.socket);
+    this.log("onopen", Compact(), this.socket);
   }
 
   onconnect() {
-    this.log('onconnect', Compact(), this.socket);
+    this.log("onconnect", Compact(), this.socket);
   }
 
   onpong(data) {
-    this.log('onpong', Compact(), data);
+    this.log("onpong", Compact(), data);
   }
 
   onerror(error) {
-    this.log('onerror', error ? ` (${error})` : '');
+    this.log("onerror", error ? ` (${error})` : "");
     this.connected = false;
     this.cleanup();
   }
 
   onclose(code, why) {
-    this.log('onclose', code, why ? ` (${why})` : '');
+    this.log("onclose", code, why ? ` (${why})` : "");
     this.connected = false;
     this.cleanup();
   }
 
   sendMessage(obj) {
-    this.log('sendMessage', Compact(), obj);
+    this.log("sendMessage", Compact(), obj);
 
     /* these carry ArrayBuffers as they are, the others need base64 */
-    const binary = this.codecName == 'none' || this.codecName == 'bjson';
+    const binary = this.codecName == "none" || this.codecName == "bjson";
     const msg = this.codec.encode(encode(obj, { binary }));
 
     if(this.send) return this.send(msg);
@@ -296,29 +332,206 @@ export class Connection {
   }
 }
 
-define(Connection.prototype, { [Symbol.toStringTag]: 'RPCConnection' });
+define(Connection.prototype, { [Symbol.toStringTag]: "RPCConnection" });
 define(Connection, { codecs });
 
 Connection.list = [];
 
-export const RPC_PARSE_ERROR = -32700;
-export const RPC_INVALID_REQUEST = -32600;
-export const RPC_METHOD_NOT_FOUND = -32601;
-export const RPC_INVALID_PARAMS = -32602;
-export const RPC_INTERNAL_ERROR = -32603;
-export const RPC_SERVER_ERROR_BASE = -32000; /* to -32099 */
+/**
+ * @class RPCServer — the JSON-RPC 2.0 endpoint.
+ *
+ * Dispatches requests from a `methods` table: a function per method name,
+ * called with the request params. A method returns its result (or a
+ * Promise of it) or throws; layer-1 methods may also answer in the legacy
+ * Respond() shape `{success, result?, error?}`.
+ *
+ * @param      {Object}   methods
+ * @param      {Boolean}  verbose
+ * @param      {Object}   codec
+ */
+export class RPCServer extends Connection {
+  #instances = {};
+
+  constructor(methods, verbose, codec) {
+    super(codec, verbose);
+
+    this.log("constructor", Compact(), { codec, verbose });
+
+    define(this, {
+      methods,
+    });
+
+    RPCServer.set.add(this);
+  }
+
+  get instances() {
+    return this.#instances;
+  }
+
+  cleanup() {
+    if(this.#instances) for(let instance in this.#instances) delete this.#instances[instance];
+  }
+
+  processMessage(msg) {
+    this.log("processMessage", msg);
+
+    if(!isObject(msg)) return MakeRpcError(null, RPC_INVALID_REQUEST, "request must be an object");
+    if(msg.jsonrpc !== RPCVersion) return MakeRpcError(msg.id, RPC_INVALID_REQUEST, `missing or wrong "jsonrpc" version: ${String(msg.jsonrpc)}`);
+    if(typeof msg.method != "string") return MakeRpcError(msg.id, RPC_INVALID_REQUEST, '"method" must be a string');
+
+    const { method, id } = msg;
+    const params = msg.params ?? [];
+
+    /* inherited Object.prototype names are no methods */
+    const fn = method in Object.prototype && !Object.hasOwn(this.methods, method) ? undefined : this.methods[method];
+
+    /* notifications (no id) are executed but never answered */
+    if(id === undefined) {
+      const ignored = error => this.log("ERROR", error?.message);
+
+      if(isFunction(fn) && Array.isArray(params))
+        try {
+          const ret = fn(...params);
+          if(isThenable(ret)) ret.then(undefined, ignored);
+        } catch(error) {
+          ignored(error);
+        }
+
+      return undefined;
+    }
+
+    if(!Array.isArray(params)) return MakeRpcError(id, RPC_INVALID_PARAMS, '"params" must be an array');
+    if(!isFunction(fn)) return MakeRpcError(id, RPC_METHOD_NOT_FOUND, `method not found: ${method}`);
+
+    const succeeded = result => {
+      /* layer-1 compat: methods may answer in the legacy Respond() shape */
+      if(isObject(result) && typeof result.success == "boolean") {
+        const { success, result: value, error } = result;
+
+        return success ? MakeRpcResult(id, value) : MakeRpcError(id, error?.code ?? RPC_INTERNAL_ERROR, error?.message ?? "error", error?.stack ? { stack: error.stack } : undefined);
+      }
+
+      return MakeRpcResult(id, result);
+    };
+    const failed = error => MakeRpcError(id, error?.code ?? RPC_INTERNAL_ERROR, error?.message ?? String(error), error?.stack ? { stack: error.stack } : undefined);
+
+    try {
+      const ret = fn(...params);
+
+      return isThenable(ret) ? ret.then(succeeded, failed) : succeeded(ret);
+    } catch(error) {
+      return failed(error);
+    }
+  }
+}
+
+define(RPCServer.prototype, { [Symbol.toStringTag]: "RPCServer" });
 
 /**
- * @class FactoryEndpoint
+ * @class RPCClient — the JSON-RPC 2.0 caller.
  *
- * @param      {Object}   classes
- * @param      {Object}   instances
+ * @param      {Boolean}  verbose
+ * @param      {Object}   codec
+ */
+export class RPCClient extends Connection {
+  #handlers = {};
+
+  constructor(verbose, codec = codecs.json(false)) {
+    super(codec, verbose);
+
+    this.log("constructor", Compact(), { codec, verbose });
+
+    RPCClient.set.add(this);
+  }
+
+  processMessage(msg) {
+    if(!isObject(msg)) return this.log("ERROR", "malformed reply");
+
+    const { id } = msg;
+
+    /* legacy (pre-2.0) replies: {id, success, result?, error?} carry no
+     * version field; accept them so an upgraded client still understands
+     * an old peer while both sides roll out */
+    const legacy = msg.jsonrpc === undefined && typeof msg.success == "boolean";
+    if(!legacy && msg.jsonrpc !== RPCVersion) return this.log("ERROR", `wrong "jsonrpc" version: ${String(msg.jsonrpc)}`);
+
+    if(id === undefined || !(id in this.#handlers)) {
+      /* a server-initiated notification, or a reply we already gave up on */
+      return callHandler(this, "notification", msg);
+    }
+
+    const { resolve, reject } = this.#handlers[id];
+    delete this.#handlers[id];
+
+    if(legacy) {
+      const { success, result, error } = msg;
+
+      if(success) resolve(result);
+      else reject(error instanceof Error ? error : Object.assign(new Error(error?.message), { remoteStack: error?.stack }));
+      return;
+    }
+
+    if("error" in msg && msg.error != null) {
+      const { code, message, data } = msg.error;
+
+      reject(Object.assign(new JsonRpcError(code, message, data), { remoteStack: data?.stack }));
+    } else {
+      resolve(msg.result);
+    }
+  }
+
+  /* calls still waiting never get an answer */
+  cleanup() {
+    for(const id in this.#handlers) {
+      this.#handlers[id].reject(new Error("connection closed"));
+      delete this.#handlers[id];
+    }
+  }
+
+  async call(method, ...params) {
+    const message = MakeRpcRequest(method, params, this.makeId());
+
+    this.log("call", Compact(), message);
+
+    const reply = new Promise((resolve, reject) => (this.#handlers[message.id] = { resolve, reject }));
+
+    try {
+      await this.sendMessage(message);
+    } catch(error) {
+      delete this.#handlers[message.id];
+      throw error;
+    }
+
+    return await reply;
+  }
+
+  /** a notification: fire-and-forget, the peer never replies */
+  notify(method, ...params) {
+    const message = MakeRpcRequest(method, params);
+
+    this.log("notify", Compact(), message);
+
+    return this.sendMessage(message);
+  }
+}
+
+define(RPCClient.prototype, { [Symbol.toStringTag]: "RPCClient" });
+
+/* ---- layer 1: object factory ------------------------------------------------- */
+
+/**
+ * @class FactoryEndpoint — a method table for RPCServer, one JSON-RPC
+ * method per object operation. Remote object references travel as
+ * registered InstanceRef values through structured-data.
  *
+ * @param      {Object}   classes    class registry, name -> constructor
+ * @param      {Boolean}  verbose
+ * @param      {Object}   instances  live instances, key -> object
  */
 export function FactoryEndpoint(classes, verbose, instances = {}) {
   const makeId = IdSequencer(0);
 
-  const log = verbose ? (...args) => LogMethod('FactoryEndpoint', ...args) : () => {};
+  const log = verbose ? (...args) => LogMethod("FactoryEndpoint", ...args) : () => {};
 
   return {
     new(name, args = []) {
@@ -329,11 +542,11 @@ export function FactoryEndpoint(classes, verbose, instances = {}) {
         instance = makeId();
         instances[instance] = obj;
       } catch({ message, stack }) {
-        return Respond(false, { message, stack });
+        return Respond(false, { code: RPC_INVALID_PARAMS, message, stack });
       }
-      log('new', Compact(), { name, args, instance });
+      log("new", Compact(), { name, args, instance });
 
-      return Respond(true, { type: 'instance', key: instance });
+      return Respond(true, { type: "instance", key: instance });
     },
     list() {
       return Respond(true, Object.keys(classes));
@@ -350,7 +563,7 @@ export function FactoryEndpoint(classes, verbose, instances = {}) {
       return Respond(false, { message: `No such method on object #${instance}: ${method}` });
     }),
     keys: instance((obj, enumerable = true) =>
-      Respond(true, GetProperties(obj, enumerable ? obj => ('keys' in obj && isFunction(obj.keys) ? [...obj.keys()] : Object.keys(obj)) : obj => Object.getOwnPropertyNames(obj))),
+      Respond(true, GetProperties(obj, enumerable ? obj => ("keys" in obj && isFunction(obj.keys) ? [...obj.keys()] : Object.keys(obj)) : obj => Object.getOwnPropertyNames(obj))),
     ),
     names: instance((obj, enumerable = true) =>
       Respond(
@@ -379,7 +592,7 @@ export function FactoryEndpoint(classes, verbose, instances = {}) {
 
       return Respond(false, { message: `No such property on object #${instance}: ${property}` });
     }),
-    set: instance((obj, property, value) => Respond(true, (obj[property] = value))),
+    set: instance((obj, property, value) => Respond(true, (obj[property] = DecodeValue(value, instances)))),
   };
 
   function instance(fn) {
@@ -402,8 +615,8 @@ export function FactoryEndpoint(classes, verbose, instances = {}) {
             if(isFunction(v)) {
               if(valueDescriptor) v = DescribeFunction(v, source);
               else {
-                v = v + '';
-                if(!source) v = v.split(/\n/g)[0].replace(/\s*{$/g, '');
+                v = v + "";
+                if(!source) v = v.split(/\n/g)[0].replace(/\s*{$/g, "");
               }
             }
 
@@ -418,141 +631,14 @@ export function FactoryEndpoint(classes, verbose, instances = {}) {
   }
 }
 
-function isCloneable(value) {
-  try {
-    encode(value);
-    return true;
-  } catch(e) {
-    return false;
-  }
-}
-
-function DescribeFunction(fn, source) {
-  const desc = { type: 'function', length: fn.length };
-
-  if(source) desc.source = fn + '';
-
-  return desc;
-}
-
-function Respond(success, resultOrError) {
-  const response = { success };
-  if(resultOrError !== undefined) response[success ? 'result' : 'error'] = resultOrError;
-  return response;
-}
-
-export class RPCServer extends Connection {
-  #instances = {};
-
-  constructor(methods, verbose, codec) {
-    super(codec, verbose);
-
-    this.log('constructor', Compact(), { codec, verbose });
-
-    define(this, {
-      methods,
-    });
-
-    RPCServer.set.add(this);
-  }
-
-  get instances() {
-    return this.#instances;
-  }
-
-  cleanup() {
-    if(this.#instances) for(let instance in this.#instances) delete this.#instances[instance];
-  }
-
-  processMessage(msg) {
-    this.log('processMessage', msg);
-
-    if(!('method' in msg)) return { id: msg.id, ...Respond(false, { message: `No method specified` }) };
-
-    const { method, id, params } = msg;
-
-    const fn = this.methods[method];
-    const reply = response => ({ id, ...response });
-    const failed = error => {
-      this.log('ERROR', error?.message);
-      return reply(Respond(false, error));
-    };
-
-    try {
-      const ret = fn(...(params ?? []));
-
-      return isThenable(ret) ? ret.then(reply, failed) : reply(ret);
-    } catch(error) {
-      return failed(error);
-    }
-  }
-}
-
-define(RPCServer.prototype, { [Symbol.toStringTag]: 'RPCServer' });
-
 /**
- * @class This class describes a client connection.
+ * @class FactoryClient — creates remote objects and returns a Proxy for
+ * each. Method calls and property access become JSON-RPC calls; arbitrary
+ * values travel through structured-data.
  *
- * @class      RPCClient
- * @param      {Object} classes
- * @param      {Object} codec
- * @param      {Boolean} verbose
- *
+ * @param      {Boolean}  verbose
+ * @param      {Object}   codec
  */
-export class RPCClient extends Connection {
-  #handlers = {};
-
-  constructor(verbose, codec = codecs.json(false)) {
-    super(codec, verbose);
-
-    this.log('constructor', Compact(), { codec, verbose });
-
-    RPCClient.set.add(this);
-  }
-
-  processMessage(msg) {
-    const { id, success, result, error } = msg;
-
-    if(!success) this.log('ERROR', error?.message + '\n' + error?.stack);
-    else this.log('processMessage', Compact(), msg);
-
-    if(id === undefined || !(id in this.#handlers)) return;
-
-    const { resolve, reject } = this.#handlers[id];
-    delete this.#handlers[id];
-
-    if(success) resolve(result);
-    else reject(error instanceof Error ? error : Object.assign(new Error(error?.message), { remoteStack: error?.stack }));
-  }
-
-  /* calls still waiting never get an answer */
-  cleanup() {
-    for(const id in this.#handlers) {
-      this.#handlers[id].reject(new Error('connection closed'));
-      delete this.#handlers[id];
-    }
-  }
-
-  async call(method, ...params) {
-    const message = { method, params, id: this.makeId() };
-
-    this.log('call', Compact(), message);
-
-    const reply = new Promise((resolve, reject) => (this.#handlers[message.id] = { resolve, reject }));
-
-    try {
-      await this.sendMessage(message);
-    } catch(error) {
-      delete this.#handlers[message.id];
-      throw error;
-    }
-
-    return await reply;
-  }
-}
-
-define(RPCClient.prototype, { [Symbol.toStringTag]: 'RPCClient' });
-
 export class FactoryClient extends RPCClient {
   constructor(verbose, codec) {
     super(verbose, codec);
@@ -560,13 +646,13 @@ export class FactoryClient extends RPCClient {
 
   async new(className, ...params) {
     const { key: instance } = await this.call(
-      'new',
+      "new",
       className,
       params.map(a => EncodeValue(a)),
     );
 
-    const methodList = await this.call('methods', instance, true, false),
-      propertyList = await this.call('properties', instance, true, false);
+    const methodList = await this.call("methods", instance, true, false),
+      propertyList = await this.call("properties", instance, true, false);
 
     const methods = methodList.map(([key]) => key);
     const properties = propertyList.map(([key]) => key);
@@ -583,47 +669,59 @@ export class FactoryClient extends RPCClient {
           if((tmp = methods.indexOf(prop)) != -1) {
             return (...args) =>
               this.call(
-                'invoke',
+                "invoke",
                 instance,
                 prop,
                 args.map(a => EncodeValue(a)),
               );
           } else if((tmp = properties.indexOf(prop)) != -1) {
-            return this.call('get', instance, prop);
+            return this.call("get", instance, prop);
           }
         },
-        ownKeys: target => [...methods, ...properties],
-        /* a getter, so that enumerating the keys does not fetch every value */
-        getOwnPropertyDescriptor(target, prop) {
+        ownKeys: () => [...new Set([...methods, ...properties])],
+        set: (target, prop, value) => {
+          if(properties.indexOf(prop) == -1) return false;
+          this.call("set", instance, prop, EncodeValue(value)).catch(err => this.log("ERROR", "set failed:", prop, err?.message ?? err));
+          return true;
+        },
+        /* a getter for properties, so enumerating the keys does not fetch
+         * every value; methods come back as functions through get() */
+        getOwnPropertyDescriptor: (target, prop) => {
           const { writable, ...desc } = descriptors[prop] ?? {};
 
-          return { ...desc, configurable: true, get: () => this.get(target, prop) };
+          if(methods.indexOf(prop) != -1) return { ...desc, enumerable: true, configurable: true, writable: false };
+
+          return { ...desc, enumerable: true, configurable: true, get: () => this.call("get", instance, prop) };
         },
       },
     );
   }
 
-  list = () => this.call('list');
+  list = () => this.call("list");
   id = proxy => proxy[idSymbol];
 }
 
 /**
- * @class RPC socket
+ * @class RPC socket — wires Connection endpoints to a WebSocket-like
+ * transport. `service` may be:
+ *   - a Connection instance, shared by every socket (as before), or
+ *   - a Connection subclass, instantiated per socket with `...args`, or
+ *   - a factory function returning a Connection per socket
  *
  * @class      RPCSocket
  * @param      {String}   url
  * @param      {Function} service
- * @param      {Object}   classes
  * @param      {Boolean}  verbose
- *
+ * @param      {...*}     args    passed to the service constructor/factory
  */
 export class RPCSocket {
-  constructor(url, service, verbose) {
+  constructor(url, service, verbose, ...args) {
     define(this, {
       fdlist: {},
       verbose,
       service,
-      url: typeof url != 'object' ? parseURL(url) : url,
+      args,
+      url: typeof url != "object" ? parseURL(url) : url,
       log: verbose ? (arg, ...args) => LogMethod(getPrototypeName(this), arg, ...args) : () => {},
     });
 
@@ -634,14 +732,21 @@ export class RPCSocket {
     return Object.values(this.fdlist);
   }
 
-  /*  register(ctor) {
-    const { classes } = this;
+  /* one Connection per accepted/connected socket */
+  #resolveService() {
+    const { service, args } = this;
 
-    if(typeof ctor == 'object' && ctor !== null) for(let name in ctor) classes[name] = ctor[name];
-    else classes[ctor.name] = ctor;
+    if(typeof service == "function") {
+      if(service.prototype instanceof Connection) return new service(...args);
 
-    return this;
-  }*/
+      const conn = service(...args);
+      if(isObject(conn)) return conn;
+
+      throw new TypeError("RPCSocket: service must be a Connection instance, subclass or factory");
+    }
+
+    return service;
+  }
 
   listen(createSocket = MakeWebSocket) {
     const { service, url } = this;
@@ -663,59 +768,62 @@ export class RPCSocket {
     return this;
   }
 
-  getCallbacks(ctor = this.service) {
-    let { fdlist, classes, verbose, service } = this;
-    const log = verbose ? (arg, ...args) => LogMethod(Color('callbacks', 38, 5, 220), arg, ...args) : () => {};
+  getCallbacks() {
+    let { fdlist, verbose, service } = this;
+    const log = verbose ? (arg, ...args) => LogMethod(Color("callbacks", 38, 5, 220), arg, ...args) : () => {};
 
     return {
-      onConnect(socket) {
-        log('onConnect', Compact(), socket);
+      onConnect: socket => {
+        log("onConnect", Compact(), socket);
         try {
-          fdlist[socket.fd] = service;
+          fdlist[socket.fd] ??= this.#resolveService();
           define(fdlist[socket.fd], { socket });
-          handle(socket, 'open');
+          handle(socket, "open");
         } catch(error) {
-          log('onConnect', { error });
+          log("onConnect", { error });
         }
       },
-      onOpen(socket) {
-        log('onOpen', { socket, ctor: ctor.name });
-        fdlist[socket.fd] = service;
+      onOpen: socket => {
+        log("onOpen", { socket });
+        fdlist[socket.fd] ??= this.#resolveService();
         define(fdlist[socket.fd], { socket });
-        handle(socket, 'open');
+        handle(socket, "open");
       },
-      onMessage(socket, msg) {
-        log('onMessage', Compact(), msg);
-        handle(socket, 'message', msg);
+      onMessage: (socket, msg) => {
+        log("onMessage", Compact(), msg);
+        handle(socket, "message", msg);
       },
-      onError(socket, error) {
-        log('onError', { socket, error });
-        //callHandler(instance, 'error', error);
-        handle(socket, 'error', error);
+      onError: (socket, error) => {
+        log("onError", { socket, error });
+        handle(socket, "error", error);
         remove(socket);
       },
-      onClose(socket, code, why) {
-        log('onClose', { socket, code, why });
-        handle(socket, 'close', code, why);
+      onClose: (socket, code, why) => {
+        log("onClose", { socket, code, why });
+        handle(socket, "close", code, why);
         remove(socket);
       },
-      onPong(socket, data) {
-        log('onPong', { socket, data });
-        handle(socket, 'pong', data);
+      onPong: (socket, data) => {
+        log("onPong", { socket, data });
+        handle(socket, "pong", data);
       },
     };
 
     function handle(sock, event, ...args) {
-      let conn;
-      if((conn = fdlist[sock.fd])) callHandler(conn, event, ...args);
-      else if(sock) throw new Error(`No connection for fd #${sock.fd}!`);
-      else throw new Error(`No socket!`);
-
-      return { then: fn => (fn(sock.fd), obj) };
+      const conn = sock ? fdlist[sock.fd] : undefined;
+      if(conn) return callHandler(conn, event, ...args);
+      if(event === "close" || event === "error") return undefined;
+      if(sock) throw new Error(`No connection for fd #${sock.fd}!`);
+      throw new Error(`No socket!`);
     }
 
+    /* a connection made for this socket leaves the global lists with it */
     function remove(sock) {
       const { fd } = sock;
+      const conn = fdlist[fd];
+
+      if(conn && conn !== service) for(let ctor of [Connection, RPCClient, RPCServer, conn.constructor]) ctor.set?.delete(conn);
+
       delete fdlist[fd];
     }
   }
@@ -729,18 +837,19 @@ for(let ctor of [RPCSocket, Connection, RPCClient, RPCServer]) {
       return [...set];
     },
     get last() {
-      return this.list.last;
+      const arr = this.list;
+      return arr[arr.length - 1];
     },
   });
 }
-define(RPCSocket.prototype, { [Symbol.toStringTag]: 'RPCSocket' });
+define(RPCSocket.prototype, { [Symbol.toStringTag]: "RPCSocket" });
 
 if(!isFunction(globalThis.WebSocket)) globalThis.WebSocket = function WebSocket() {};
 
 function MakeWebSocket(url, callbacks) {
   let ws;
   try {
-    ws = new WebSocket(url + '');
+    ws = new WebSocket(url + "");
   } catch(error) {
     callbacks.onError(ws, error);
     return null;
@@ -757,7 +866,7 @@ function MakeWebSocket(url, callbacks) {
 
 function hasHandler(obj, eventName) {
   if(isObject(obj)) {
-    const handler = obj['on' + eventName];
+    const handler = obj["on" + eventName];
 
     if(isFunction(handler)) return handler;
   }
@@ -772,19 +881,19 @@ export function parseURL(urlOrPort) {
   let protocol, host, port;
 
   if(!isNaN(+urlOrPort)) {
-    [protocol, host, port] = ['ws', '0.0.0.0', urlOrPort];
+    [protocol, host, port] = ["ws", "0.0.0.0", urlOrPort];
   } else {
-    [protocol = 'ws', host, port = 80] = [.../(.*:\/\/|)([^:/]*)(:[0-9]+|).*/.exec(urlOrPort)].slice(1);
-    if(typeof port == 'string') port = port.slice(1);
+    [protocol = "ws", host, port = 80] = [.../(.*:\/\/|)([^:/]*)(:[0-9]+|).*/.exec(urlOrPort)].slice(1);
+    if(typeof port == "string") port = port.slice(1);
   }
 
   port = +port;
 
   if(protocol) {
     protocol = protocol.slice(0, -3);
-    if(protocol.startsWith('http')) protocol = protocol.replace('http', 'ws');
+    if(protocol.startsWith("http")) protocol = protocol.replace("http", "ws");
   } else {
-    protocol = 'ws';
+    protocol = "ws";
   }
 
   return define(
@@ -796,7 +905,7 @@ export function parseURL(urlOrPort) {
     {
       toString() {
         const { protocol, host, port } = this;
-        return `${protocol || 'ws'}://${host}:${port}`;
+        return `${protocol || "ws"}://${host}:${port}`;
       },
     },
   );
@@ -816,7 +925,7 @@ export function GetProperties(arg, method = Object.getOwnPropertyNames, pred = (
 
     obj = proto;
     ++depth;
-  } while(typeof obj == 'object' && obj != null);
+  } while(typeof obj == "object" && obj != null);
 
   return [...set];
 }
@@ -851,7 +960,7 @@ function getPropertyDescriptors(obj, merge = true, pred = (proto, depth) => true
 
     obj = proto;
     ++depth;
-  } while(typeof obj == 'object' && obj != null);
+  } while(typeof obj == "object" && obj != null);
 
   if(merge) {
     const result = {};
@@ -873,7 +982,7 @@ function define(obj, ...args) {
     for(let prop of GetKeys(desc)) {
       propdesc[prop] = { ...desc[prop], enumerable: false, configurable: true };
 
-      if('value' in propdesc[prop]) propdesc[prop].writable = true;
+      if("value" in propdesc[prop]) propdesc[prop].writable = true;
     }
   }
 
@@ -881,41 +990,27 @@ function define(obj, ...args) {
   return obj;
 }
 
-/*export function weakDefine(obj, ...args) {
-  const propdesc = {};
-
-  for(let props of args) {
-    const desc = Object.getOwnPropertyDescriptors(props);
-
-    for(let prop of GetKeys(desc)) {
-      if(prop in obj) continue;
-
-      propdesc[prop] = { ...desc[prop], enumerable: false, configurable: true };
-
-      if('value' in propdesc[prop]) propdesc[prop].writable = true;
-    }
+function isCloneable(value) {
+  try {
+    encode(value);
+    return true;
+  } catch(e) {
+    return false;
   }
-
-  Object.defineProperties(obj, propdesc);
-  return obj;
-}*/
-
-function DeserializeKeys(e) {
-  if(Array.isArray(e)) return e.map(([k]) => k);
-  throw new Error(`DeserializeKeys e=${e}`);
 }
 
-function DeserializeObject(e) {
-  if(Array.isArray(e)) return Object.fromEntries(e);
-  throw new Error(`DeserializeObject e=${e}`);
+function DescribeFunction(fn, source) {
+  const desc = { type: "function", length: fn.length };
+
+  if(source) desc.source = fn + "";
+
+  return desc;
 }
 
-function ForwardMethods(e, ret = {}, thisObj) {
-  const keys = DeserializeKeys(e);
-
-  for(let key of keys) ret[key] = MakeCommandFunction(key, o => o.connection, thisObj);
-
-  return ret;
+function Respond(success, resultOrError) {
+  const response = { success };
+  if(resultOrError !== undefined) response[success ? "result" : "error"] = resultOrError;
+  return response;
 }
 
 function RemoveFalsish(obj) {
@@ -925,49 +1020,13 @@ function RemoveFalsish(obj) {
   return ret;
 }
 
-/*function ForwardObject(e, thisObj) {
-  const obj = ForwardMethods(e, {}, thisObj);
-
-  Log(`ForwardObject`, { e, obj, thisObj });
-
-  return obj;
-}*/
-
-function MakeCommandFunction(cmd, getConnection, thisObj, t) {
-  const pfx = [`RESPONSE to`, typeof cmd == 'symbol' ? cmd : `"${cmd}"`];
-
-  t ??= { methods: ForwardMethods, properties: DeserializeObject, symbols: DeserializeSymbols };
-
-  if(!isFunction(getConnection)) getConnection = obj => (typeof obj == 'object' && obj != null && 'connection' in obj && obj.connection) || obj;
-
-  // Log('MakeCommandFunction', { cmd, getConnection, thisObj });
-
-  return function(params = {}) {
-    const client = getConnection(this);
-    //Log('MakeCommandFunction', { client });
-    let r = client.sendCommand(cmd, params);
-    this.log(`RESPONSE to '${cmd}'`, r);
-    if(t[cmd]) r = t[cmd](r);
-    return r;
-  };
-
-  return async function(params = {}) {
-    const client = getConnection(this);
-    await client.sendCommand(cmd, params);
-    let r = await client.waitFor('response');
-    if(t[cmd]) r = t[cmd](r);
-    this.log(`RESPONSE to '${cmd}'`, r);
-    return r;
-  };
-}
-
 /* a single value in the wire format, a list */
 export function SerializeValue(value) {
   return encode(value);
 }
 
 export function DeserializeSymbols(names) {
-  return names.map(n => n.replace(/Symbol\./, '')).map(n => Symbol[n]);
+  return names.map(n => n.replace(/Symbol\./, "")).map(n => Symbol[n]);
 }
 
 export function DeserializeValue(list) {
@@ -977,9 +1036,11 @@ export function DeserializeValue(list) {
 export const RPCConnect =
   (url, verbosity = 1) =>
   (createSocket = MakeWebSocket) =>
-    new RPCSocket(url, RPCClient, verbosity).connect(createSocket);
+    new RPCSocket(url, RPCClient, verbosity, verbosity).connect(createSocket);
 
+/* layer-1 server: `methods` is a FactoryEndpoint()-style table (or the
+ * result of FactoryEndpoint(classes, verbose)) */
 export const RPCListen =
-  (url, verbosity = 1) =>
+  (url, methods, verbosity = 1) =>
   (createSocket = MakeWebSocket) =>
-    new RPCSocket(url, RPCServer, verbosity).listen(createSocket);
+    new RPCSocket(url, RPCServer, verbosity, methods, verbosity).listen(createSocket);
