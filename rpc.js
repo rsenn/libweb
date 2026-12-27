@@ -1,3 +1,7 @@
+import { decode, deserializeSymbol, encode, register, serializeSymbol } from './structured-data.js';
+
+export { register, serializeSymbol, deserializeSymbol };
+
 const IdSequencer = (start = 0, typedArr = Uint32Array, a) => ((a = new typedArr([start])), () => a[0]++);
 const StringLength = str => str.replace(/\x1b\[[^m]*m/g, '').length;
 const PadEnd = (str, n, ch = ' ') => str + ch.repeat(Math.max(0, n - StringLength(str)));
@@ -26,15 +30,6 @@ function isFunction(value) {
 
 function isThenable(value) {
   return isObject(value) && isFunction(value.then);
-}
-
-const TypedArrayPrototype = Object.getPrototypeOf(Uint32Array.prototype);
-const TypedArrayConstructor = TypedArrayPrototype.constructor;
-
-function isTypedArray(value) {
-  try {
-    return TypedArrayPrototype === Object.getPrototypeOf(Object.getPrototypeOf(value));
-  } catch(e) {}
 }
 
 function getPrototypeName(proto) {
@@ -152,39 +147,34 @@ RPCFactory.prototype = function() {};
 
 define(RPCFactory.prototype, { [Symbol.toStringTag]: 'RPCFactory' });
 
-export function EncodeValue(arg) {
-  if(typeof arg == 'object' && arg != null) {
-    if(arg instanceof RegExp) return { type: 'regexp', source: arg.source, flags: arg.flags };
-    if(arg[idSymbol]) return { type: 'instance', key: arg[idSymbol] };
-    if(typeof arg.instance == 'number') return { type: 'instance', key: arg.instance };
-    if(typeof arg.type == 'string' && 'value' in arg) return arg;
+/* a remote object as an argument, only its id travels */
+class InstanceRef {
+  static [serializeSymbol](ref) {
+    return ref.key;
   }
 
-  return { type: typeof arg, value: arg };
+  static [deserializeSymbol](key) {
+    return new InstanceRef(key);
+  }
+
+  constructor(key) {
+    this.key = key;
+  }
 }
 
-export function DecodeValue(arg, instances) {
-  if(typeof arg == 'object' && arg != null) {
-    if(typeof arg.instance == 'number') return instances[arg.instance];
-    if(typeof arg.type == 'string' && 'value' in arg) {
-      const { type, value } = arg;
+register(InstanceRef, 'rpc.instance');
 
-      switch (type) {
-        case 'instance':
-          return instances[arg.key];
-        case 'number':
-          return +value;
-        case 'regexp':
-          const { source, flags } = arg;
-          return new RegExp(source, flags);
-
-        default:
-          return value;
-      }
-    }
+export function EncodeValue(arg) {
+  if(isObject(arg)) {
+    if(arg[idSymbol] !== undefined) return new InstanceRef(arg[idSymbol]);
+    if(arg instanceof RPCObject) return new InstanceRef(arg.instance);
   }
 
   return arg;
+}
+
+export function DecodeValue(arg, instances) {
+  return arg instanceof InstanceRef ? instances[arg.key] : arg;
 }
 
 /**
@@ -216,13 +206,14 @@ export class Connection {
     this.log(`ERROR: ${message}`);
     this.exception = new Error(message);
     this.log('error(', message, ')');
-    this.close(1002, message.slice(0, 128));
+    /* a browser WebSocket takes only 1000 or 3000-4999 and 123 bytes */
+    this.close(4002, message.replace(/[^\x20-\x7e]/g, '?').slice(0, 123));
     return this.exception;
   }
 
   close(status = 1000, reason = 'closed') {
     this.log('close(', status, reason, ')');
-    this.socket.close(status, reason);
+    this.socket?.close(status, reason);
     delete this.fd;
     this.connected = false;
   }
@@ -235,17 +226,33 @@ export class Connection {
     let data;
 
     try {
-      data = codec.decode((msg && msg.data) || msg);
+      data = decode(codec.decode((msg && msg.data) || msg));
     } catch(err) {
-      this.log('ERROR', err.message);
-      data = (msg && msg.data) || msg;
+      this.error(`cannot decode message: ${err.message}`);
+      this.cleanup?.();
+      return;
     }
 
     let response = this.processMessage(data);
     //this.log('onmessage', response);
 
-    if(isThenable(response)) response.then(r => this.sendMessage(r));
-    else if(response !== undefined) this.sendMessage(response);
+    if(isThenable(response)) response.then(r => this.sendReply(r));
+    else if(response !== undefined) this.sendReply(response);
+  }
+
+  /* a result that cannot be encoded is answered with the error */
+  sendReply(reply) {
+    const failed = error => {
+      if(reply.id === undefined) throw error;
+
+      return this.sendMessage({ id: reply.id, ...Respond(false, error) });
+    };
+
+    try {
+      return this.sendMessage(reply);
+    } catch(error) {
+      return failed(error);
+    }
   }
 
   processMessage(data) {
@@ -280,7 +287,9 @@ export class Connection {
   sendMessage(obj) {
     this.log('sendMessage', Compact(), obj);
 
-    const msg = this.codec.encode(obj);
+    /* these carry ArrayBuffers as they are, the others need base64 */
+    const binary = this.codecName == 'none' || this.codecName == 'bjson';
+    const msg = this.codec.encode(encode(obj, { binary }));
 
     if(this.send) return this.send(msg);
     else if(this.socket) return this.socket.send(msg);
@@ -365,7 +374,7 @@ export function FactoryEndpoint(classes, verbose, instances = {}) {
     get: instance((obj, property, instance) => {
       if(property in obj /* && !isFunction(obj[property])*/) {
         const result = obj[property];
-        return Respond(true, SerializeValue(result));
+        return Respond(true, result);
       }
 
       return Respond(false, { message: `No such property on object #${instance}: ${property}` });
@@ -383,24 +392,47 @@ export function FactoryEndpoint(classes, verbose, instances = {}) {
       Respond(
         true,
         GetKeys(d).reduce((acc, key) => {
-          const { value, ...desc } = d[key];
+          /* accessors are functions, they stay here */
+          const { value, get, set, ...desc } = d[key];
           let v = value || obj[key];
 
-          if(pred(v)) {
-            if(valueDescriptor) {
-              v = SerializeValue(v, source);
-              //   for(let flag of ['enumerable', 'writable', 'configurable']) if(!(flag in defaults) || desc[flag] == defaults[flag]) v[flag] = desc[flag];
-            } else if(isFunction(v)) {
-              v = v + '';
-              if(!source) v = v.split(/\n/g)[0].replace(/\s*{$/g, '');
+          if(pred(v) && isCloneable(key)) {
+            const entry = [key];
+
+            if(isFunction(v)) {
+              if(valueDescriptor) v = DescribeFunction(v, source);
+              else {
+                v = v + '';
+                if(!source) v = v.split(/\n/g)[0].replace(/\s*{$/g, '');
+              }
             }
-            acc.push([keyDescriptor ? SerializeValue(key) : key, v, RemoveFalsish(desc)]);
+
+            /* a value that cannot be sent is left out, the key stays */
+            entry.push(isCloneable(v) ? v : undefined, RemoveFalsish(desc));
+            acc.push(entry);
           }
           return acc;
         }, []),
       )
     );
   }
+}
+
+function isCloneable(value) {
+  try {
+    encode(value);
+    return true;
+  } catch(e) {
+    return false;
+  }
+}
+
+function DescribeFunction(fn, source) {
+  const desc = { type: 'function', length: fn.length };
+
+  if(source) desc.source = fn + '';
+
+  return desc;
 }
 
 function Respond(success, resultOrError) {
@@ -435,22 +467,24 @@ export class RPCServer extends Connection {
   processMessage(msg) {
     this.log('processMessage', msg);
 
-    if(!('method' in msg)) return Respond(msg.id, false, `No method specified`);
+    if(!('method' in msg)) return { id: msg.id, ...Respond(false, { message: `No method specified` }) };
 
     const { method, id, params } = msg;
 
     const fn = this.methods[method];
-    let ret;
+    const reply = response => ({ id, ...response });
+    const failed = error => {
+      this.log('ERROR', error?.message);
+      return reply(Respond(false, error));
+    };
 
     try {
-      ret = fn(...(params ?? []));
+      const ret = fn(...(params ?? []));
+
+      return isThenable(ret) ? ret.then(reply, failed) : reply(ret);
     } catch(error) {
-      this.log('ERROR', error.message);
+      return failed(error);
     }
-
-    ret = { id, ...ret };
-
-    return ret;
   }
 }
 
@@ -477,12 +511,26 @@ export class RPCClient extends Connection {
   }
 
   processMessage(msg) {
-    if(!msg.success) this.log('ERROR', error.message + '\n' + error.stack);
+    const { id, success, result, error } = msg;
+
+    if(!success) this.log('ERROR', error?.message + '\n' + error?.stack);
     else this.log('processMessage', Compact(), msg);
 
-    const { id, result } = msg;
+    if(id === undefined || !(id in this.#handlers)) return;
 
-    if(id !== undefined) if (id in this.#handlers) this.#handlers[id](result);
+    const { resolve, reject } = this.#handlers[id];
+    delete this.#handlers[id];
+
+    if(success) resolve(result);
+    else reject(error instanceof Error ? error : Object.assign(new Error(error?.message), { remoteStack: error?.stack }));
+  }
+
+  /* calls still waiting never get an answer */
+  cleanup() {
+    for(const id in this.#handlers) {
+      this.#handlers[id].reject(new Error('connection closed'));
+      delete this.#handlers[id];
+    }
   }
 
   async call(method, ...params) {
@@ -490,9 +538,16 @@ export class RPCClient extends Connection {
 
     this.log('call', Compact(), message);
 
-    await this.sendMessage(message);
+    const reply = new Promise((resolve, reject) => (this.#handlers[message.id] = { resolve, reject }));
 
-    return await new Promise((resolve, reject) => (this.#handlers[message.id] = resolve));
+    try {
+      await this.sendMessage(message);
+    } catch(error) {
+      delete this.#handlers[message.id];
+      throw error;
+    }
+
+    return await reply;
   }
 }
 
@@ -513,15 +568,14 @@ export class FactoryClient extends RPCClient {
     const methodList = await this.call('methods', instance, true, false),
       propertyList = await this.call('properties', instance, true, false);
 
-    const methods = methodList.map(([key, value]) => key).map(DeserializeValue);
-    const properties = propertyList.map(([key, value]) => key).map(DeserializeValue);
-    const descriptors = Object.fromEntries([...methodList, ...propertyList].map(([key, value, desc]) => [DeserializeValue(key), desc]));
+    const methods = methodList.map(([key]) => key);
+    const properties = propertyList.map(([key]) => key);
+    const descriptors = Object.fromEntries([...methodList, ...propertyList].map(([key, value, desc]) => [key, desc]));
 
     return new Proxy(
       {},
       {
         get: (target, prop) => {
-          let sprop = SerializeValue(prop);
           let tmp;
 
           if(prop == idSymbol) return instance;
@@ -535,16 +589,15 @@ export class FactoryClient extends RPCClient {
                 args.map(a => EncodeValue(a)),
               );
           } else if((tmp = properties.indexOf(prop)) != -1) {
-            return this.call('get', instance, prop).then(DeserializeValue);
+            return this.call('get', instance, prop);
           }
         },
         ownKeys: target => [...methods, ...properties],
+        /* a getter, so that enumerating the keys does not fetch every value */
         getOwnPropertyDescriptor(target, prop) {
-          return {
-            configurable: true,
-            ...(descriptors[prop] ?? {}),
-            value: this.get(target, prop),
-          };
+          const { writable, ...desc } = descriptors[prop] ?? {};
+
+          return { ...desc, configurable: true, get: () => this.get(target, prop) };
         },
       },
     );
@@ -847,22 +900,14 @@ function define(obj, ...args) {
   return obj;
 }*/
 
-function DeserializeEntries(e) {
-  if(Array.isArray(e)) return e.map(a => a.map(DeserializeValue));
-  throw new Error(`DeserializeEntries e=${inspect(e)}`);
-}
-
 function DeserializeKeys(e) {
-  if(Array.isArray(e)) return e.map(([k]) => DeserializeValue(k));
-  throw new Error(`DeserializeKeys e=${inspect(e)}`);
-}
-
-function DeserializeMap(e) {
-  return new Map(DeserializeEntries(e));
+  if(Array.isArray(e)) return e.map(([k]) => k);
+  throw new Error(`DeserializeKeys e=${e}`);
 }
 
 function DeserializeObject(e) {
-  return Object.fromEntries(DeserializeEntries(e));
+  if(Array.isArray(e)) return Object.fromEntries(e);
+  throw new Error(`DeserializeObject e=${e}`);
 }
 
 function ForwardMethods(e, ret = {}, thisObj) {
@@ -916,56 +961,17 @@ function MakeCommandFunction(cmd, getConnection, thisObj, t) {
   };
 }
 
-export function SerializeValue(value, source = false) {
-  const type = typeof value;
-  let desc = { type };
-
-  if(type == 'object' && value != null) {
-    desc['class'] = getPrototypeName(value) ?? getPrototypeName(Object.getPrototypeOf(value));
-  } else if(type == 'symbol') {
-    desc['description'] = value.description;
-    desc['symbol'] = value.toString();
-  } else if(type == 'function') {
-    if(value.length !== undefined) desc['length'] = value.length;
-  }
-
-  if(type == 'object') {
-    if(value instanceof ArrayBuffer) {
-      let array = new Uint8Array(value);
-      value = [...array];
-      desc['class'] = 'ArrayBuffer';
-      // delete desc['chain'];
-    } else if(isTypedArray(value)) {
-      value = [...value].map(n => (typeof n == 'number' ? n : n + ''));
-    } else if(value instanceof Set) {
-      value = [...value];
-    }
-  }
-
-  if(isFunction(value)) {
-    if(source) desc.source = value + '';
-  } else if(typeof value != 'symbol') {
-    desc.value = value;
-  }
-
-  return desc;
+/* a single value in the wire format, a list */
+export function SerializeValue(value) {
+  return encode(value);
 }
 
 export function DeserializeSymbols(names) {
   return names.map(n => n.replace(/Symbol\./, '')).map(n => Symbol[n]);
 }
 
-export function DeserializeValue(desc) {
-  if(desc.type == 'symbol') return Symbol.for(desc.description);
-  if(desc.type == 'object' && 'class' in desc) {
-    let ctor = globalThis[desc.class];
-
-    if(ctor && ctor !== Array) {
-      desc.value = new ctor(desc.value);
-    }
-  }
-
-  return desc.value;
+export function DeserializeValue(list) {
+  return decode(list);
 }
 
 export const RPCConnect =
