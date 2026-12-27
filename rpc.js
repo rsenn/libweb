@@ -1,14 +1,17 @@
 /* rpc.js — layered remote procedure calls
  *
- *   layer 0: JSON-RPC 2.0 message protocol, transport-agnostic
+ *   layer 0: JSON-RPC 1.0 / 2.0 message protocol, transport-agnostic
  *     Connection    framing + codec + lifecycle; plug in a WebSocket via
  *                   `socket`, any fd-like via `send`/`fd`
- *     RPCServer     {"jsonrpc":"2.0","method","params","id"}  ->
- *                   {"jsonrpc":"2.0","result":…, "id"}  or
- *                   {"jsonrpc":"2.0","error":{"code","msg",…}, "id"}
+ *     RPCServer     2.0: {"jsonrpc":"2.0","method","params","id"}  ->
+ *                        {"jsonrpc":"2.0","result":…, "id"}  or
+ *                        {"jsonrpc":"2.0","error":{"code","message",…}, "id"}
+ *                   1.0: {"method","params","id"}  ->
+ *                        {"result":…,"error":null,"id"}  or
+ *                        {"result":null,"error":{"code","message",…},"id"}
  *     RPCClient     call() -> Promise, notify() -> fire-and-forget
  *
- *   layer 1: object factory, speaks JSON-RPC 2.0 through layer 0
+ *   layer 1: object factory, speaks JSON-RPC 1.0 / 2.0 through layer 0
  *     FactoryEndpoint  method table for RPCServer
  *                      (new/list/delete/invoke/keys/names/symbols/
  *                       properties/methods/get/set)
@@ -94,9 +97,10 @@ Object.defineProperty(MessageTransceiver, Symbol.hasInstance, {
   value: instance => [MessageReceiver, MessageTransmitter].every(ctor => ctor[Symbol.hasInstance](instance)),
 });
 
-/* ---- layer 0: JSON-RPC 2.0 -------------------------------------------------- */
+/* ---- layer 0: JSON-RPC 1.0 / 2.0 ------------------------------------------- */
 
 export const RPCVersion = "2.0";
+export const RPCVersion1 = "1.0";
 
 /* standard JSON-RPC 2.0 error codes (the -32000…-32099 range stays reserved
  * for the application) */
@@ -121,21 +125,32 @@ export class JsonRpcError extends Error {
   }
 }
 
-export const MakeRpcRequest = (method, params = [], id) => ({
-  jsonrpc: RPCVersion,
-  method,
-  params,
-  ...(id === undefined ? {} : { id }),
-});
+export const MakeRpcRequest = (method, params = [], id, version = RPCVersion) =>
+  version === RPCVersion1
+    ? {
+        method,
+        params,
+        id: id === undefined ? null : id,
+      }
+    : {
+        jsonrpc: version,
+        method,
+        params,
+        ...(id === undefined ? {} : { id }),
+      };
 
 /* a successful response; a missing result becomes null per spec */
-export const MakeRpcResult = (id, result) => ({ jsonrpc: RPCVersion, id, result: result === undefined ? null : result });
+export const MakeRpcResult = (id, result, version = RPCVersion) =>
+  version === RPCVersion1
+    ? { result: result === undefined ? null : result, error: null, id: id ?? null }
+    : { jsonrpc: version, id, result: result === undefined ? null : result };
 
-export const MakeRpcError = (id, code, message, data) => ({
-  jsonrpc: RPCVersion,
-  id: id ?? null,
-  error: { code, message, ...(data === undefined ? {} : { data }) },
-});
+export const MakeRpcError = (id, code, message, data, version = RPCVersion) => {
+  const error = { code, message, ...(data === undefined ? {} : { data }) };
+  return version === RPCVersion1
+    ? { result: null, error, id: id ?? null }
+    : { jsonrpc: version, id: id ?? null, error };
+};
 
 export const codecs = {
   none() {
@@ -203,17 +218,19 @@ export function DecodeValue(arg, instances) {
  *
  * @param      {Object}   codec
  * @param      {Boolean}  verbose
+ * @param      {String}   version  "2.0" (default) or "1.0"
  *
  */
 export class Connection {
   static fromSocket = new WeakMap();
 
-  constructor(codec, verbose) {
+  constructor(codec, verbose, version = RPCVersion) {
     codec ??= "json";
 
     define(this, {
       makeId: IdSequencer(0),
       exception: null,
+      version,
       log: verbose ? (arg, ...args) => LogMethod(getPrototypeName(this), arg, ...args) : () => {},
     });
 
@@ -252,7 +269,7 @@ export class Connection {
       this.error(`cannot decode message: ${err.message}`);
       /* per JSON-RPC 2.0 a parse error is reported with a null id */
       try {
-        this.sendMessage(MakeRpcError(null, RPC_PARSE_ERROR, err.message));
+        this.sendMessage(MakeRpcError(null, RPC_PARSE_ERROR, err.message, undefined, this.version));
       } catch {}
       this.cleanup?.();
       return;
@@ -267,7 +284,8 @@ export class Connection {
         err => {
           const id = isObject(data) ? data.id : null;
           if(id !== undefined) {
-            this.sendReply(MakeRpcError(id, err?.code ?? RPC_INTERNAL_ERROR, err?.message ?? String(err)));
+            const ver = isObject(data) && data.jsonrpc === undefined && this.version === RPCVersion1 ? RPCVersion1 : this.version;
+            this.sendReply(MakeRpcError(id, err?.code ?? RPC_INTERNAL_ERROR, err?.message ?? String(err), undefined, ver));
           }
         },
       );
@@ -281,7 +299,8 @@ export class Connection {
     const failed = error => {
       if(!isObject(reply) || reply.id === undefined) throw error;
 
-      return this.sendMessage(MakeRpcError(reply.id, error?.code ?? RPC_INTERNAL_ERROR, error?.message ?? String(error), error?.stack ? { stack: error.stack } : undefined));
+      const ver = reply.jsonrpc === undefined ? RPCVersion1 : reply.jsonrpc;
+      return this.sendMessage(MakeRpcError(reply.id, error?.code ?? RPC_INTERNAL_ERROR, error?.message ?? String(error), error?.stack ? { stack: error.stack } : undefined, ver));
     };
 
     try {
@@ -338,7 +357,7 @@ define(Connection, { codecs });
 Connection.list = [];
 
 /**
- * @class RPCServer — the JSON-RPC 2.0 endpoint.
+ * @class RPCServer — the JSON-RPC 1.0 / 2.0 endpoint.
  *
  * Dispatches requests from a `methods` table: a function per method name,
  * called with the request params. A method returns its result (or a
@@ -348,14 +367,15 @@ Connection.list = [];
  * @param      {Object}   methods
  * @param      {Boolean}  verbose
  * @param      {Object}   codec
+ * @param      {String}   version  "2.0" (default) or "1.0"
  */
 export class RPCServer extends Connection {
   #instances = {};
 
-  constructor(methods, verbose, codec) {
-    super(codec, verbose);
+  constructor(methods, verbose, codec, version = RPCVersion) {
+    super(codec, verbose, version);
 
-    this.log("constructor", Compact(), { codec, verbose });
+    this.log("constructor", Compact(), { codec, verbose, version });
 
     define(this, {
       methods,
@@ -375,9 +395,15 @@ export class RPCServer extends Connection {
   processMessage(msg) {
     this.log("processMessage", msg);
 
-    if(!isObject(msg)) return MakeRpcError(null, RPC_INVALID_REQUEST, "request must be an object");
-    if(msg.jsonrpc !== RPCVersion) return MakeRpcError(msg.id, RPC_INVALID_REQUEST, `missing or wrong "jsonrpc" version: ${String(msg.jsonrpc)}`);
-    if(typeof msg.method != "string") return MakeRpcError(msg.id, RPC_INVALID_REQUEST, '"method" must be a string');
+    if(!isObject(msg)) return MakeRpcError(null, RPC_INVALID_REQUEST, "request must be an object", undefined, this.version);
+
+    const isV1 = msg.jsonrpc === undefined && "method" in msg;
+    const reqVersion = isV1 ? RPCVersion1 : msg.jsonrpc;
+
+    if(!isV1 && msg.jsonrpc !== RPCVersion)
+      return MakeRpcError(msg.id, RPC_INVALID_REQUEST, `missing or wrong "jsonrpc" version: ${String(msg.jsonrpc)}`, undefined, this.version);
+    if(typeof msg.method != "string")
+      return MakeRpcError(msg.id, RPC_INVALID_REQUEST, '"method" must be a string', undefined, reqVersion);
 
     const { method, id } = msg;
     const params = msg.params ?? [];
@@ -385,8 +411,10 @@ export class RPCServer extends Connection {
     /* inherited Object.prototype names are no methods */
     const fn = method in Object.prototype && !Object.hasOwn(this.methods, method) ? undefined : this.methods[method];
 
-    /* notifications (no id) are executed but never answered */
-    if(id === undefined) {
+    /* notifications: v1.0 uses id === null, v2.0 omits id */
+    const isNotification = isV1 ? id === null || id === undefined : id === undefined;
+
+    if(isNotification) {
       const ignored = error => this.log("ERROR", error?.message);
 
       if(isFunction(fn) && Array.isArray(params))
@@ -400,20 +428,23 @@ export class RPCServer extends Connection {
       return undefined;
     }
 
-    if(!Array.isArray(params)) return MakeRpcError(id, RPC_INVALID_PARAMS, '"params" must be an array');
-    if(!isFunction(fn)) return MakeRpcError(id, RPC_METHOD_NOT_FOUND, `method not found: ${method}`);
+    if(!Array.isArray(params)) return MakeRpcError(id, RPC_INVALID_PARAMS, '"params" must be an array', undefined, reqVersion);
+    if(!isFunction(fn)) return MakeRpcError(id, RPC_METHOD_NOT_FOUND, `method not found: ${method}`, undefined, reqVersion);
 
     const succeeded = result => {
       /* layer-1 compat: methods may answer in the legacy Respond() shape */
       if(isObject(result) && typeof result.success == "boolean") {
         const { success, result: value, error } = result;
 
-        return success ? MakeRpcResult(id, value) : MakeRpcError(id, error?.code ?? RPC_INTERNAL_ERROR, error?.message ?? "error", error?.stack ? { stack: error.stack } : undefined);
+        return success
+          ? MakeRpcResult(id, value, reqVersion)
+          : MakeRpcError(id, error?.code ?? RPC_INTERNAL_ERROR, error?.message ?? "error", error?.stack ? { stack: error.stack } : undefined, reqVersion);
       }
 
-      return MakeRpcResult(id, result);
+      return MakeRpcResult(id, result, reqVersion);
     };
-    const failed = error => MakeRpcError(id, error?.code ?? RPC_INTERNAL_ERROR, error?.message ?? String(error), error?.stack ? { stack: error.stack } : undefined);
+    const failed = error =>
+      MakeRpcError(id, error?.code ?? RPC_INTERNAL_ERROR, error?.message ?? String(error), error?.stack ? { stack: error.stack } : undefined, reqVersion);
 
     try {
       const ret = fn(...params);
@@ -428,18 +459,19 @@ export class RPCServer extends Connection {
 define(RPCServer.prototype, { [Symbol.toStringTag]: "RPCServer" });
 
 /**
- * @class RPCClient — the JSON-RPC 2.0 caller.
+ * @class RPCClient — the JSON-RPC 1.0 / 2.0 caller.
  *
  * @param      {Boolean}  verbose
  * @param      {Object}   codec
+ * @param      {String}   version  "2.0" (default) or "1.0"
  */
 export class RPCClient extends Connection {
   #handlers = {};
 
-  constructor(verbose, codec = codecs.json(false)) {
-    super(codec, verbose);
+  constructor(verbose, codec = codecs.json(false), version = RPCVersion) {
+    super(codec, verbose, version);
 
-    this.log("constructor", Compact(), { codec, verbose });
+    this.log("constructor", Compact(), { codec, verbose, version });
 
     RPCClient.set.add(this);
   }
@@ -449,13 +481,15 @@ export class RPCClient extends Connection {
 
     const { id } = msg;
 
-    /* legacy (pre-2.0) replies: {id, success, result?, error?} carry no
-     * version field; accept them so an upgraded client still understands
-     * an old peer while both sides roll out */
+    /* legacy pre-2.0 shape: {id, success, result?, error?} */
     const legacy = msg.jsonrpc === undefined && typeof msg.success == "boolean";
-    if(!legacy && msg.jsonrpc !== RPCVersion) return this.log("ERROR", `wrong "jsonrpc" version: ${String(msg.jsonrpc)}`);
+    /* JSON-RPC 1.0 reply: {result, error, id} with no jsonrpc field */
+    const isV1 = !legacy && msg.jsonrpc === undefined && ("result" in msg || "error" in msg);
 
-    if(id === undefined || !(id in this.#handlers)) {
+    if(!legacy && !isV1 && msg.jsonrpc !== RPCVersion)
+      return this.log("ERROR", `wrong "jsonrpc" version: ${String(msg.jsonrpc)}`);
+
+    if(id === undefined || id === null || !(id in this.#handlers)) {
       /* a server-initiated notification, or a reply we already gave up on */
       return callHandler(this, "notification", msg);
     }
@@ -472,7 +506,7 @@ export class RPCClient extends Connection {
     }
 
     if("error" in msg && msg.error != null) {
-      const { code, message, data } = msg.error;
+      const { code, message, data } = isObject(msg.error) ? msg.error : { code: RPC_INTERNAL_ERROR, message: String(msg.error) };
 
       reject(Object.assign(new JsonRpcError(code, message, data), { remoteStack: data?.stack }));
     } else {
@@ -489,7 +523,7 @@ export class RPCClient extends Connection {
   }
 
   async call(method, ...params) {
-    const message = MakeRpcRequest(method, params, this.makeId());
+    const message = MakeRpcRequest(method, params, this.makeId(), this.version);
 
     this.log("call", Compact(), message);
 
@@ -507,7 +541,7 @@ export class RPCClient extends Connection {
 
   /** a notification: fire-and-forget, the peer never replies */
   notify(method, ...params) {
-    const message = MakeRpcRequest(method, params);
+    const message = MakeRpcRequest(method, params, undefined, this.version);
 
     this.log("notify", Compact(), message);
 
@@ -638,10 +672,11 @@ export function FactoryEndpoint(classes, verbose, instances = {}) {
  *
  * @param      {Boolean}  verbose
  * @param      {Object}   codec
+ * @param      {String}   version  "2.0" (default) or "1.0"
  */
 export class FactoryClient extends RPCClient {
-  constructor(verbose, codec) {
-    super(verbose, codec);
+  constructor(verbose, codec, version = RPCVersion) {
+    super(verbose, codec, version);
   }
 
   async new(className, ...params) {
@@ -1034,13 +1069,13 @@ export function DeserializeValue(list) {
 }
 
 export const RPCConnect =
-  (url, verbosity = 1) =>
+  (url, verbosity = 1, version = RPCVersion) =>
   (createSocket = MakeWebSocket) =>
-    new RPCSocket(url, RPCClient, verbosity, verbosity).connect(createSocket);
+    new RPCSocket(url, RPCClient, verbosity, verbosity, undefined, version).connect(createSocket);
 
 /* layer-1 server: `methods` is a FactoryEndpoint()-style table (or the
  * result of FactoryEndpoint(classes, verbose)) */
 export const RPCListen =
-  (url, methods, verbosity = 1) =>
+  (url, methods, verbosity = 1, version = RPCVersion) =>
   (createSocket = MakeWebSocket) =>
-    new RPCSocket(url, RPCServer, verbosity, methods, verbosity).listen(createSocket);
+    new RPCSocket(url, RPCServer, verbosity, methods, verbosity, undefined, version).listen(createSocket);
